@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630">
+  <defs>
+    <linearGradient id="bg" x1="0" x2="1" y1="0" y2="1">
+      <stop offset="0" stop-color="#0a4d2c"/>
+      <stop offset="1" stop-color="#0e6b3d"/>
+    </linearGradient>
+    <linearGradient id="brand" x1="0" x2="1" y1="0" y2="1">
+      <stop offset="0" stop-color="#fb923c"/>
+      <stop offset="1" stop-color="#c2410c"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <g transform="translate(80,170)">
+    <rect width="120" height="120" rx="22" fill="url(#brand)"/>
+    <text x="60" y="92" font-family="'Bebas Neue','Inter',sans-serif" font-size="84" font-weight="700" text-anchor="middle" fill="#0b0d10">G</text>
+  </g>
+  <g font-family="'Bebas Neue','Inter',sans-serif" fill="#f5f7fa">
+    <text x="240" y="240" font-size="86" font-weight="700" letter-spacing="2">GAMETIME</text>
+    <text x="240" y="310" font-size="36" font-weight="500" fill="#fed7aa">Real cards. Real stakes. Played online.</text>
+  </g>
+  <text x="80" y="560" font-family="'Inter',sans-serif" font-size="22" fill="#b9c0cc">Hold'em · Pot-Limit Omaha · 7-Card Stud · Blackjack · Slots</text>
+</svg>

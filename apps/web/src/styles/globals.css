@@ -1,0 +1,23 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Theme tokens are also injected as CSS vars by app/layout.tsx so non-Tailwind
+   code (third-party widgets, inline SVGs) can use them via var(--color-brand-500). */
+:root {
+  color-scheme: dark;
+}
+
+html, body {
+  background: theme("colors.surface.0");
+  color: theme("colors.text-hi");
+  font-family: theme("fontFamily.sans");
+  -webkit-font-smoothing: antialiased;
+}
+
+.felt {
+  background:
+    radial-gradient(circle at 50% 30%, theme("colors.felt.DEFAULT") 0%, theme("colors.felt.dark") 70%);
+  border: 18px solid theme("colors.felt.rail");
+  box-shadow: inset 0 0 80px rgba(0, 0, 0, 0.5);
+}

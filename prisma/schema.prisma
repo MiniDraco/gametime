@@ -1,0 +1,564 @@
+// =============================================================================
+// gametime — database schema
+// PostgreSQL, money in BIGINT minor units (e.g. cents). Never use FLOAT.
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// -----------------------------------------------------------------------------
+// Identity & access
+// -----------------------------------------------------------------------------
+
+enum UserRole {
+  PLAYER
+  SUPPORT
+  ADMIN
+  OWNER
+}
+
+enum AccountStatus {
+  ACTIVE
+  COOLOFF      // user-initiated short break
+  SELF_EXCLUDED
+  SUSPENDED    // operator action
+  CLOSED
+}
+
+enum KycStatus {
+  UNVERIFIED
+  PENDING
+  VERIFIED
+  REJECTED
+  EXPIRED
+}
+
+model User {
+  id            String         @id @default(cuid())
+  email         String         @unique
+  emailVerified DateTime?
+  passwordHash  String?        // null when only OAuth
+  /// Public-facing handle, shown at the table. Unique when set.
+  displayName   String?        @unique
+  role          UserRole       @default(PLAYER)
+  status        AccountStatus  @default(ACTIVE)
+
+  // Geo / age — collected at signup, re-checked on deposit/withdraw.
+  countryCode   String?        // ISO-3166-1 alpha-2
+  dateOfBirth   DateTime?
+
+  kycStatus     KycStatus      @default(UNVERIFIED)
+  kycProviderId String?        // external provider's reference
+  kycCheckedAt  DateTime?
+
+  cooloffUntil       DateTime?
+  selfExcludedUntil  DateTime?  // null = indefinite when status = SELF_EXCLUDED
+
+  /// Bumped on password reset, password change, and 2FA disable. Embedded in
+  /// JWT at sign-in; `auth()` rejects sessions whose embedded version is older
+  /// than the current value. Defeats the "stolen-cookie keeps access after
+  /// victim resets" class of bugs.
+  tokenVersion  Int            @default(0)
+
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+  lastLoginAt   DateTime?
+  lastLoginIp   String?
+
+  wallet        Wallet?
+  rgLimits      RgLimit[]
+  sessions      Session[]
+  deposits      Deposit[]
+  withdrawals   Withdrawal[]
+  bets          Bet[]
+  hands         HandPlayer[]
+  auditEntries  AuditLog[]     @relation("AuditActor")
+  resetTokens   PasswordResetToken[]     @relation("UserResetTokens")
+  emailTokens   EmailVerificationToken[] @relation("UserEmailTokens")
+  twoFactor     TwoFactorSecret?         @relation("UserTwoFactor")
+
+  @@index([status])
+  @@index([kycStatus])
+  @@index([countryCode])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  token        String   @unique
+  ip           String?
+  userAgent    String?
+  createdAt    DateTime @default(now())
+  expiresAt    DateTime
+  revokedAt    DateTime?
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+// -----------------------------------------------------------------------------
+// Wallet & double-entry ledger
+//
+// Rule: every value movement is a JournalEntry with two or more Postings whose
+// sum of `amountMinor` equals zero. Wallet.balanceMinor is a denormalized
+// cache, but is *always* recomputable as SUM(postings) for the user's account.
+// Do not mutate Wallet.balanceMinor directly — go through ledger functions.
+// -----------------------------------------------------------------------------
+
+enum AccountType {
+  USER_CASH        // a player's cash balance
+  USER_BONUS       // a player's bonus balance (segregated, may have play-through)
+  HOUSE            // operator's own
+  PROVIDER_INTAKE  // funds in transit from payment processor (deposit pending)
+  PROVIDER_PAYOUT  // funds queued to processor for withdrawal
+  GAME_POT         // ephemeral pot during a hand / round
+  RAKE             // operator rake collected
+  PROMO            // promotional issuance source
+  TAX              // jurisdictional tax withholding
+}
+
+model LedgerAccount {
+  id          String       @id @default(cuid())
+  type        AccountType
+  ownerUserId String?      // null for HOUSE/PROVIDER/etc.
+  currency    String       @default("USD")
+  label       String?
+  createdAt   DateTime     @default(now())
+
+  postings    Posting[]
+
+  /// User accounts: (type, ownerUserId, currency) is genuinely unique.
+  /// System accounts (HOUSE, RAKE, PROVIDER_*, etc.) use deterministic ids
+  /// of the form `sys-<TYPE>` or `sys-<TYPE>-<label>` instead, because
+  /// Postgres treats NULLs as distinct in this composite unique. Always
+  /// allocate via `core/accounts.ts > systemAccount(...)` to avoid duplicates.
+  @@unique([type, ownerUserId, currency])
+  @@index([ownerUserId])
+}
+
+model Wallet {
+  id            String   @id @default(cuid())
+  userId        String   @unique
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  cashAccountId String   // -> LedgerAccount(USER_CASH)
+  bonusAccountId String  // -> LedgerAccount(USER_BONUS)
+
+  // Cached for fast reads. Reconciled by a periodic job and on each posting.
+  cashBalanceMinor   BigInt @default(0)
+  bonusBalanceMinor  BigInt @default(0)
+  currency           String @default("USD")
+
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+enum JournalKind {
+  DEPOSIT
+  WITHDRAWAL
+  BET
+  PAYOUT
+  RAKE
+  BONUS_GRANT
+  BONUS_FORFEIT
+  ADJUSTMENT     // manual admin correction (requires reason)
+  REFUND
+  CHARGEBACK
+  TAX_WITHHOLD
+}
+
+model JournalEntry {
+  id           String       @id @default(cuid())
+  kind         JournalKind
+  /// Idempotency key. Required for any flow that may retry (webhooks, game payouts).
+  idempotencyKey String     @unique
+  reason       String?      // free text — REQUIRED for ADJUSTMENT
+  createdAt    DateTime     @default(now())
+  createdBy    String?      // userId of admin if applicable
+  /// Optional links — only one is set depending on `kind`.
+  depositId    String?      @unique
+  withdrawalId String?      @unique
+  betId        String?      @unique
+  handId       String?
+
+  postings     Posting[]
+
+  @@index([kind, createdAt])
+  @@index([handId])
+}
+
+model Posting {
+  id           String       @id @default(cuid())
+  journalId    String
+  journal      JournalEntry @relation(fields: [journalId], references: [id], onDelete: Cascade)
+  accountId    String
+  account      LedgerAccount @relation(fields: [accountId], references: [id])
+  /// Signed minor units. Sum across all postings of a journal MUST be 0.
+  amountMinor  BigInt
+  currency     String       @default("USD")
+  createdAt    DateTime     @default(now())
+
+  @@index([accountId, createdAt])
+  @@index([journalId])
+}
+
+// -----------------------------------------------------------------------------
+// Payments — deposits & withdrawals
+// -----------------------------------------------------------------------------
+
+enum PaymentStatus {
+  PENDING
+  AUTHORIZED
+  CAPTURED
+  FAILED
+  REFUNDED
+  CHARGEBACK
+  CANCELLED
+}
+
+model Deposit {
+  id              String        @id @default(cuid())
+  userId          String
+  user            User          @relation(fields: [userId], references: [id])
+  packId          String?       // currency.packs[].id (optional — ad-hoc deposits)
+  amountMinor     BigInt
+  creditMinor     BigInt        // amount actually credited (incl. bonus)
+  currency        String        @default("USD")
+  provider        String        // e.g. "worldpay-gaming"
+  providerRef     String?       @unique
+  status          PaymentStatus @default(PENDING)
+  failureCode     String?
+  failureMessage  String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  capturedAt      DateTime?
+
+  @@index([userId, createdAt])
+  @@index([status])
+}
+
+model Withdrawal {
+  id              String        @id @default(cuid())
+  userId          String
+  user            User          @relation(fields: [userId], references: [id])
+  amountMinor     BigInt
+  currency        String        @default("USD")
+  provider        String
+  providerRef     String?       @unique
+  status          PaymentStatus @default(PENDING)
+  failureCode     String?
+  failureMessage  String?
+  /// Set when admin or AML hold blocks payout; cleared when released.
+  reviewHoldReason String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  paidAt          DateTime?
+
+  @@index([userId, createdAt])
+  @@index([status])
+}
+
+// -----------------------------------------------------------------------------
+// Game events — bets, hands, rounds
+// -----------------------------------------------------------------------------
+
+enum GameId {
+  HOLDEM
+  OMAHA
+  STUD
+  BLACKJACK
+  SLOTS
+}
+
+model Hand {
+  id            String       @id @default(cuid())
+  game          GameId
+  tableId       String?      // for poker
+  /// Cryptographic hand identifier — published in user's history for verifiability.
+  publicId      String       @unique
+  /// Pre-shuffle commit (HMAC of seed). Seed revealed after hand completes.
+  seedCommit    String
+  seedReveal    String?
+  potMinor      BigInt       @default(0)
+  rakeMinor     BigInt       @default(0)
+  startedAt     DateTime     @default(now())
+  endedAt       DateTime?
+  /// Full event log of the hand (deal, bet, fold, showdown). JSON.
+  eventsJson    Json?
+
+  bets          Bet[]
+  players       HandPlayer[]
+
+  @@index([game, startedAt])
+  @@index([tableId])
+}
+
+model HandPlayer {
+  handId       String
+  hand         Hand    @relation(fields: [handId], references: [id], onDelete: Cascade)
+  userId       String
+  user         User    @relation(fields: [userId], references: [id])
+  seat         Int
+  buyInMinor   BigInt
+  netResultMinor BigInt   @default(0)
+  /// Hole cards revealed at showdown only. Null if folded or never seen.
+  holeCardsJson Json?
+
+  @@id([handId, userId])
+  @@index([userId])
+}
+
+model Bet {
+  id           String   @id @default(cuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id])
+  game         GameId
+  handId       String?
+  hand         Hand?    @relation(fields: [handId], references: [id])
+  stakeMinor   BigInt
+  payoutMinor  BigInt   @default(0)
+  /// Net = payout - stake. Computed and stored for fast reporting.
+  netMinor     BigInt   @default(0)
+  currency     String   @default("USD")
+  /// Game-specific detail blob (e.g. blackjack actions, slot symbols, fold round).
+  detailJson   Json?
+  placedAt     DateTime @default(now())
+  settledAt    DateTime?
+
+  @@index([userId, placedAt])
+  @@index([game, placedAt])
+  @@index([handId])
+}
+
+// -----------------------------------------------------------------------------
+// Responsible-gambling controls
+// -----------------------------------------------------------------------------
+
+enum RgScope {
+  DEPOSIT_DAILY
+  DEPOSIT_WEEKLY
+  DEPOSIT_MONTHLY
+  LOSS_DAILY
+  LOSS_WEEKLY
+  LOSS_MONTHLY
+  WAGER_DAILY
+  WAGER_WEEKLY
+  WAGER_MONTHLY
+  SESSION_TIME_MIN
+}
+
+model RgLimit {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  scope       RgScope
+  /// Minor units for money limits, minutes for SESSION_TIME_MIN.
+  valueMinor  BigInt
+  /// Effective immediately when reducing; delayed when increasing (per RG_COOLOFF_INCREASE_DELAY_HOURS).
+  effectiveAt DateTime
+  createdAt   DateTime @default(now())
+  /// When superseded by a newer row, this is set; current value is the row with replacedAt = NULL.
+  replacedAt  DateTime?
+
+  @@index([userId, scope, replacedAt])
+}
+
+// -----------------------------------------------------------------------------
+// Audit log — every admin action and every sensitive event.
+// -----------------------------------------------------------------------------
+
+enum AuditAction {
+  USER_LOGIN
+  USER_LOGIN_FAILED
+  USER_REGISTERED
+  USER_KYC_SUBMITTED
+  USER_KYC_VERIFIED
+  USER_KYC_REJECTED
+  USER_SELF_EXCLUDED
+  USER_COOLOFF
+  USER_RG_LIMIT_CHANGED
+  USER_REALITY_CHECK_SHOWN
+  USER_WITHDRAWAL_REQUESTED
+  USER_PASSWORD_RESET
+  USER_PASSWORD_CHANGED
+  USER_2FA_ENABLED
+  USER_2FA_DISABLED
+  ADMIN_BALANCE_ADJUSTMENT
+  ADMIN_USER_SUSPENDED
+  ADMIN_USER_REINSTATED
+  ADMIN_WITHDRAWAL_HELD
+  ADMIN_WITHDRAWAL_RELEASED
+  ADMIN_LOGIN
+  ADMIN_CONFIG_CHANGED
+  ADMIN_BRANDING_UPLOADED
+  ADMIN_TABLE_UPSERTED
+  ADMIN_SLOT_MACHINE_UPSERTED
+  PAYMENT_PROVIDER_WEBHOOK
+  GEO_BLOCK_REJECTION
+  RG_LIMIT_BLOCKED_DEPOSIT
+  RNG_SEED_GENERATED
+  RNG_SEED_REVEALED
+  RATE_LIMIT_TRIGGERED
+}
+
+model AuditLog {
+  id         String      @id @default(cuid())
+  action     AuditAction
+  /// Who performed the action — null for system events.
+  actorId    String?
+  actor      User?       @relation("AuditActor", fields: [actorId], references: [id])
+  /// What it was about — usually a userId, but can be a journalId / depositId / etc.
+  subjectId  String?
+  ip         String?
+  /// Free-form structured detail.
+  detailJson Json?
+  createdAt  DateTime    @default(now())
+
+  @@index([actorId, createdAt])
+  @@index([subjectId, createdAt])
+  @@index([action, createdAt])
+}
+
+// -----------------------------------------------------------------------------
+// Game-server config — table definitions live in DB so admins can edit them
+// without redeploys. Game RULES live in code (certified); these are stakes.
+// -----------------------------------------------------------------------------
+
+enum TableStatus {
+  OPEN
+  PAUSED
+  CLOSED
+}
+
+model PokerTable {
+  id              String      @id @default(cuid())
+  game            GameId      // HOLDEM | OMAHA | STUD
+  name            String
+  smallBlindMinor BigInt
+  bigBlindMinor   BigInt
+  minBuyInMinor   BigInt
+  maxBuyInMinor   BigInt
+  maxSeats        Int
+  rakePercent     Int         // basis points; 500 = 5%
+  rakeCapMinor    BigInt
+  status          TableStatus @default(OPEN)
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  @@index([game, status])
+}
+
+model SlotMachine {
+  id           String   @id @default(cuid())
+  name         String
+  /// Published return-to-player as basis points (9650 = 96.50%).
+  rtpBp        Int
+  minBetMinor  BigInt
+  maxBetMinor  BigInt
+  /// Reel / paytable definition — referenced by game-server.
+  configJson   Json
+  enabled      Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+// -----------------------------------------------------------------------------
+// Operator-editable runtime config.
+//
+// Three tables, one purpose:
+//   SiteConfig    — JSON-encoded plain settings (siteName, license footer,
+//                   allowed countries, RG defaults). Read by the lib/config
+//                   helper and merged on top of static branding defaults.
+//   SecretConfig  — encrypted secrets (provider API keys, webhook secrets).
+//                   Encrypted with CONFIG_ENCRYPTION_KEY (32 bytes hex) using
+//                   AES-256-GCM. Operator never pastes a secret into a file.
+//   BrandingAsset — uploaded logo / favicon / OG card. The /branding/assets/
+//                   route prefers DB rows over the file system.
+//
+// Everything an operator changes through /setup or /admin/config lands in one
+// of these three tables. Build-time changes (Tailwind palette generation) are
+// rare and called out in the UI with a "rebuild required" hint.
+// -----------------------------------------------------------------------------
+
+model SiteConfig {
+  key       String   @id
+  /// JSON-encoded value — string, number, boolean, array, or object.
+  valueJson Json
+  updatedAt DateTime @updatedAt
+  updatedBy String?
+}
+
+model SecretConfig {
+  key        String   @id
+  /// AES-256-GCM ciphertext, base64-encoded (includes auth tag).
+  ciphertext String
+  /// 12-byte IV, base64-encoded.
+  iv         String
+  /// Last 4 visible chars for display in the admin UI; never the full secret.
+  hint       String?
+  updatedAt  DateTime @updatedAt
+  updatedBy  String?
+}
+
+model BrandingAsset {
+  /// File name as referenced by branding code, e.g. "logo.svg", "favicon.svg".
+  key         String   @id
+  contentType String
+  /// Raw bytes. SVG/PNG only; size guarded by upload route.
+  data        Bytes
+  updatedAt   DateTime @updatedAt
+  updatedBy   String?
+}
+
+// -----------------------------------------------------------------------------
+// Account-management tokens (password reset, email verification)
+// -----------------------------------------------------------------------------
+
+model PasswordResetToken {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation("UserResetTokens", fields: [userId], references: [id], onDelete: Cascade)
+  /// SHA-256 of the raw token, hex; raw token never stored.
+  tokenHash String   @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime @default(now())
+  ip        String?
+
+  @@index([userId, createdAt])
+}
+
+model EmailVerificationToken {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation("UserEmailTokens", fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String   @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+}
+
+// -----------------------------------------------------------------------------
+// Two-factor auth (TOTP RFC 6238). Operator-recommended for ADMIN/OWNER.
+// -----------------------------------------------------------------------------
+
+model TwoFactorSecret {
+  userId         String   @id
+  user           User     @relation("UserTwoFactor", fields: [userId], references: [id], onDelete: Cascade)
+  /// Base32 secret, encrypted at rest with CONFIG_ENCRYPTION_KEY.
+  ciphertext     String
+  iv             String
+  enabledAt      DateTime?
+  /// SHA-256 hashes of one-time recovery codes. Hashes consumed are removed.
+  recoveryHashes String[] @default([])
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}

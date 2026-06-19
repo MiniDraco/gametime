@@ -1,0 +1,27 @@
+{
+  "name": "@gametime/game-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@gametime/branding": "workspace:*",
+    "@gametime/shared": "workspace:*",
+    "@prisma/client": "^5.20.0",
+    "ioredis": "^5.4.1",
+    "pino": "^9.5.0",
+    "socket.io": "^4.7.5",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.5",
+    "tsx": "^4.19.1",
+    "typescript": "^5.6.3"
+  }
+}
